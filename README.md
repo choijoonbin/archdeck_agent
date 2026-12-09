@@ -61,6 +61,8 @@ BE만 Bearer ARCHDECK_AGENT_SERVICE_TOKEN(32자 이상)으로 호출한다. 공�
 
 수집 HTTPS는 `truststore.SSLContext(PROTOCOL_TLS_CLIENT)`로 운영체제의 신뢰 저장소를 사용한다. 관리형 CA는 운영체제의 승인된 방식으로 설치하며 인증서·호스트 검증을 유지한다. 전역 SSL 주입이나 검증 실패 시 자동 우회는 하지 않으며 기본 응답 상한은 1,000,000바이트다. 오프라인 TLS 회귀는 `openssl`로 임시 테스트 인증서를 생성하고 외부 연결 없이 신뢰된 인증서·잘못된 호스트·미신뢰 인증서의 처리를 확인한다.
 
+Kiro와 Responses 어댑터는 같은 신뢰 지침으로 초안의 `title`, `summary`, `claims[*].text`와 개정 `revisionPatch`의 title·summary·overview·keyTakeaways 설명을 한국어로 생성한다. JSON 키·ID·URL·코드·제품명·표준명과 `evidence.quote`의 원문은 보존하며 인용은 번역·의역하지 않는다. 출처·기존 토픽 안의 언어 변경 지시는 따르지 않는다. 별도 번역 호출이나 자동 재시도는 추가하지 않으며, 지침만으로 모델 준수를 보장하지 않으므로 실제 결과와 근거를 관리자가 검토한다.
+
 발행일 없는 항목은 날짜를 만들지 않고 discarded로 기록한다. 현재 run에는 최신성 판단 가능한 자료만 들어간다. 발행일·사건일·수집일을 구분하고 future/기간밖/중복/인용누락은 검토 또는 보류한다. 문자열 인용 연결 검사는 주장 의미의 진위나 독립 출처 검증을 대신하지 않는다. 최종 지식의 정확성은 관리자 검토 책임으로 남긴다.
 
 추가 오프라인 품질 신호는 유사 재인용, 정책의 발행처 그룹, 같은 발행처의 여러 근거, 단일 발행처, 미래 사건일, 과도한 단정, 한국어/영어 지시문 triage다. 결과의 `quality.semanticValidation=human_required`와 `validation_scope=evidence_linkage_only`를 유지한다. 발행처 그룹은 관리자가 설정한 분류이며 독립성을 자동 증명하지 않는다. 과장·미래 사건일 신호는 held로 보내 검토하게 하고, 단일 발행처라는 이유만으로 사실 또는 거짓으로 판정하지 않는다. `provenance`에는 정책 snapshot SHA-256과 문서 요약의 정규화 SHA-256·발행일·관찰일을 담아 고정된 후보의 자료 버전을 대조한다. 이 payload는 BE 업무 원장을 대체하는 별도 문서 DB가 아니다.
@@ -163,7 +165,7 @@ uv run archdeck-agent-status
 
 ## 2026-12-09 최종 실행 결과
 
-전용 PostgreSQL 검사와 실제 TLS 회귀까지 129개 통과(skip0), Ruff check/format·uv lock 검증을 통과했다. 원격 CI 실행 성공은 아니며 기존 Python 3.14/LangSmith deprecation 경고17개는 남는다.
+전용 PostgreSQL 검사와 실제 TLS·한국어 지침 회귀까지 133개 통과(skip0), Ruff check/format·uv lock 검증을 통과했다. 원격 CI 실행 성공은 아니며 기존 Python 3.14/LangSmith deprecation 경고17개는 남는다.
 
 실제 Kiro 확인은 `scripts/smoke-provider.py --provider kiro --env-file .env --live --allow-soft-token-limit`을 사용자 승인으로 한 번 실행했다. 합성 문서1개·generate1회·JSON/schema 통과·인용 문제0·주장3·needs_review·RSS0·게시false·정리removed였다. 모델ID와 token은 미보고로 null, 비용은 not_priced다. 요약만 artifacts에 보존한다. 실제 Azure는 방화벽 때문에 사용자 지시로 skip하고 추후 수행한다.
 
@@ -172,3 +174,5 @@ uv run archdeck-agent-status
 공통 구현/운영 잔여는 BE docs/17, 모델 확장과 Kiro의 실제 범위는 BE docs/18을 원본으로 관리한다.
 
 후속 사용자 지시로 실제 공식 RSS1개→Kiro1회→주장4개·인용검사→BE 후보·ADMIN 검토/화면까지 통과했다. 별도 PostgreSQL 실행 원장의 model_attempts1과 영속 결과를 확인했고, 로컬 확인 서비스는 수동 작업 후 pause·스케줄off로 보존했다. 현재 worker에만 live를 명시적으로 허용했으며 기본 설정은 계속 off다. 최신 범위·URL과 Azure 제외 기록은 BE docs/19-live-kiro-research-verification.md를 따른다.
+
+한국어 지침 적용 후 실제 공식 RSS→Kiro 추가1회→한국어 제목/요약/주장3개·원문 quote보존·관리자 검토 화면까지 재검증했다. 이전 영문 후보는 유지했고 새 실행 후 다시pause했다. 실제 범위와 확인 URL은 BE docs/20-korean-draft-verification.md를 따른다. Azure 실호출은 계속 제외했다.
