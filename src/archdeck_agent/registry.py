@@ -136,14 +136,16 @@ class PostgresRegistry:
             ).fetchone()
             return row is not None
 
-    def reserve_model(self, claim: Claim):
+    def reserve_model(self, claim: Claim, max_attempts: int = 2):
+        if not 1 <= max_attempts <= 2:
+            raise RegistryConflict("invalid_model_attempt_limit")
         with self.db() as db:
             changed = db.execute(
                 "UPDATE execution_registry SET model_attempts=model_attempts+1 "
                 "WHERE run_id=%s AND fence=%s AND owner=%s AND generation=%s "
                 "AND cancelled=false AND lease_until>clock_timestamp() AND result IS NULL "
-                "AND model_attempts<2",
-                (claim.run_id, claim.fence, claim.owner, claim.generation),
+                "AND model_attempts<%s",
+                (claim.run_id, claim.fence, claim.owner, claim.generation, max_attempts),
             ).rowcount
             if not changed:
                 raise RegistryConflict("model_attempt_budget_exhausted_or_stale")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -26,9 +27,12 @@ from .contracts import (
     SourceDocument,
     TopicRevisionContext,
 )
-from .provider import ProviderConfiguration, ResponsesDraftProvider
+from .policy import excerpt_digest
+from .provider_registry import create_provider, provider_receipt
 from .registry import PostgresRegistry, RegistryConflict
 from .workflow import evaluate_fixture
+
+logger = logging.getLogger("archdeck_agent.execution")
 
 
 class ExecutionRequest(Contract):
@@ -43,6 +47,33 @@ class RuntimeErrorCode(ValueError):
     pass
 
 
+def execution_payload(request):
+    """Keep older persisted request identities stable when optional contracts evolve."""
+    value = request.model_dump(mode="json")
+    for field in ("execution_budget", "include_terms", "exclude_terms"):
+        if field not in request.policy.model_fields_set:
+            value["policy"].pop(field, None)
+    if (
+        "execution_budget" in value["policy"]
+        and "require_hard_token_limit" not in request.policy.execution_budget.model_fields_set
+    ):
+        value["policy"]["execution_budget"].pop("require_hard_token_limit", None)
+    if request.targetTopic:
+        topic = request.targetTopic.topic
+        for field in (
+            "sources",
+            "applicableVersion",
+            "reviewedAt",
+            "reviewStatus",
+            "reviewNote",
+            "applicability",
+            "publication",
+        ):
+            if field not in topic.model_fields_set:
+                value["targetTopic"]["topic"].pop(field, None)
+    return value
+
+
 class LiveState(TypedDict, total=False):
     documents: list[dict]
     discarded: list[dict]
@@ -50,6 +81,10 @@ class LiveState(TypedDict, total=False):
     result: dict
     usage: dict
     request_hash: str
+    input_token_bound: int
+    output_token_limit: int
+    provider_info: dict
+    response_byte_limit: int | None
 
 
 class ResearchRuntime:
@@ -57,9 +92,7 @@ class ResearchRuntime:
         self.path = Path(path or os.getenv("ARCHDECK_AGENT_STATE_PATH", "artifacts/runtime.sqlite"))
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.fetcher_factory = fetcher_factory
-        self.provider_factory = provider_factory or (
-            lambda: ResponsesDraftProvider(ProviderConfiguration.from_environment())
-        )
+        self.provider_factory = provider_factory or create_provider
         self.lock = threading.Lock()
         mode = os.getenv("ARCHDECK_AGENT_DISTRIBUTED", "false").lower()
         if mode not in {"true", "false"}:
@@ -120,17 +153,52 @@ class ResearchRuntime:
             db.execute("UPDATE executions SET cancelled=1 WHERE run_id=?", (run_id,))
 
     def execute(self, request):
-        if self.distributed:
-            return self._distributed_execute(request)
-        if not self.lock.acquire(blocking=False):
-            raise RuntimeErrorCode("worker_busy")
+        started = time.monotonic()
+        logger.info(
+            json.dumps(
+                {"event": "run_started", "runId": request.runId, "leaseFence": request.leaseFence}
+            )
+        )
         try:
-            return self._execute(request)
-        finally:
-            self.lock.release()
+            if self.distributed:
+                result = self._distributed_execute(request)
+            else:
+                if not self.lock.acquire(blocking=False):
+                    raise RuntimeErrorCode("worker_busy")
+                try:
+                    result = self._execute(request)
+                finally:
+                    self.lock.release()
+        except Exception as error:
+            logger.warning(
+                json.dumps(
+                    {
+                        "event": "run_failed",
+                        "runId": request.runId,
+                        "leaseFence": request.leaseFence,
+                        "failureCategory": type(error).__name__,
+                    }
+                )
+            )
+            raise
+        logger.info(
+            json.dumps(
+                {
+                    "event": "run_completed",
+                    "runId": request.runId,
+                    "leaseFence": request.leaseFence,
+                    "status": result["status"],
+                    "elapsedMs": round((time.monotonic() - started) * 1000),
+                    "documentCount": len(result.get("documents", [])),
+                    "issueCount": len(result.get("issues", [])),
+                }
+            )
+        )
+        return result
 
     def _distributed_execute(self, request):
-        identity = request.model_dump(mode="json", exclude={"leaseFence"})
+        identity = execution_payload(request)
+        identity.pop("leaseFence")
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         try:
             claim = self.registry.claim(request.runId, request.leaseFence, digest)
@@ -161,7 +229,11 @@ class ResearchRuntime:
             raise RuntimeErrorCode(str(error)) from None
 
     def _execute(self, request, claim=None, lost=None):
-        request_hash = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+        request_hash = hashlib.sha256(
+            json.dumps(
+                execution_payload(request), ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
         if claim is None:
             with self.database() as db:
                 previous = db.execute(
@@ -255,8 +327,48 @@ class ResearchRuntime:
                         "risk_flags": [],
                     }
                 }
+            budget = request.policy.execution_budget
+            provider = self.provider_factory()
+            capabilities = getattr(provider, "capabilities", None)
+            if budget.require_hard_token_limit and (
+                capabilities is None or capabilities.output_limit != "native_tokens"
+            ):
+                raise RuntimeErrorCode("provider_hard_token_limit_unsupported")
+            if hasattr(provider, "constrain_output"):
+                provider.constrain_output(budget.max_output_tokens)
+            if hasattr(provider, "set_cancel_check"):
+                provider.set_cancel_check(guard)
+            output_limit = min(
+                budget.max_output_tokens,
+                getattr(
+                    getattr(provider, "configuration", None),
+                    "max_output_tokens",
+                    budget.max_output_tokens,
+                ),
+            )
+            context = json.dumps(
+                {
+                    "domain": request.policy.domain_id,
+                    "sources": state["documents"],
+                    **(
+                        {
+                            "targetTopic": request.targetTopic.model_dump(
+                                mode="json", exclude_none=True
+                            )
+                        }
+                        if request.targetTopic
+                        else {}
+                    ),
+                },
+                ensure_ascii=False,
+            )
+            # UTF-8 bytes are a conservative token upper bound. Reserve prompt/schema
+            # overhead as well; fail closed before any potentially paid request.
+            input_bound = len(context.encode("utf-8")) + 16_000
+            if (input_bound + output_limit) * budget.max_model_attempts > budget.max_total_tokens:
+                raise RuntimeErrorCode("execution_token_budget_exhausted")
             if claim is not None:
-                self.registry.reserve_model(claim)
+                self.registry.reserve_model(claim, budget.max_model_attempts)
             else:
                 with self.database() as db:
                     db.execute(
@@ -266,34 +378,34 @@ class ResearchRuntime:
                     )
                     changed = db.execute(
                         "UPDATE model_reservations SET attempts=attempts+1 "
-                        "WHERE run_id=? AND fence=? AND attempts<2",
-                        (request.runId, request.leaseFence),
+                        "WHERE run_id=? AND fence=? AND attempts<?",
+                        (request.runId, request.leaseFence, budget.max_model_attempts),
                     ).rowcount
                     if not changed:
                         raise RuntimeErrorCode("model_attempt_budget_exhausted")
             guard()
-            provider = self.provider_factory()
-            draft = provider.generate(
-                json.dumps(
-                    {
-                        "domain": request.policy.domain_id,
-                        "sources": state["documents"],
-                        **(
-                            {
-                                "targetTopic": request.targetTopic.model_dump(
-                                    mode="json", exclude_none=True
-                                )
-                            }
-                            if request.targetTopic
-                            else {}
-                        ),
-                    },
-                    ensure_ascii=False,
-                ),
-                request.runId,
-            )
+            draft = provider.generate(context, request.runId)
             guard()
-            return {"draft": draft.model_dump(), "usage": getattr(provider, "last_usage", {})}
+            usage = getattr(provider, "last_usage", {})
+            if any(
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+                for value in usage.values()
+            ):
+                raise RuntimeErrorCode("invalid_token_usage")
+            if usage.get("total_tokens", 0) > budget.max_total_tokens:
+                raise RuntimeErrorCode("reported_token_budget_exceeded")
+            if usage.get("output_tokens", 0) > output_limit:
+                raise RuntimeErrorCode("reported_output_budget_exceeded")
+            return {
+                "draft": draft.model_dump(),
+                "usage": usage,
+                "input_token_bound": input_bound,
+                "output_token_limit": output_limit,
+                "provider_info": provider_receipt(provider),
+                "response_byte_limit": getattr(
+                    getattr(provider, "configuration", None), "max_response_bytes", None
+                ),
+            }
 
         def validate(state):
             guard()
@@ -308,6 +420,15 @@ class ResearchRuntime:
                 ),
             )
             evaluated = evaluate_fixture(harness)
+            if claim is not None:
+                attempts = self.registry.model_attempts(request.runId)
+            else:
+                with self.database() as db:
+                    row = db.execute(
+                        "SELECT attempts FROM model_reservations WHERE run_id=? AND fence=?",
+                        (request.runId, request.leaseFence),
+                    ).fetchone()
+                    attempts = row[0] if row else 0
             return {
                 "result": {
                     "runId": request.runId,
@@ -317,16 +438,48 @@ class ResearchRuntime:
                     "documents": state["documents"],
                     "discarded": state["discarded"],
                     "issues": evaluated.issues,
+                    "quality": evaluated.quality,
+                    "provenance": {
+                        "policySnapshotSha256": hashlib.sha256(
+                            json.dumps(
+                                request.policy.model_dump(mode="json"), sort_keys=True
+                            ).encode()
+                        ).hexdigest(),
+                        "documentVersions": [
+                            {
+                                "sourceId": item["source_id"],
+                                "url": item["url"],
+                                "excerptSha256": excerpt_digest(item["excerpt"]),
+                                "publishedAt": item["published_at"],
+                                "observedAt": item["observed_at"],
+                            }
+                            for item in state["documents"]
+                        ],
+                    },
                     "published": False,
                     "usage": {
                         "modelCalls": 1 if state["documents"] else 0,
-                        **(
-                            {"modelAttemptsReserved": self.registry.model_attempts(request.runId)}
-                            if claim is not None
-                            else {}
-                        ),
+                        "modelAttemptsReserved": attempts,
                         "costStatus": "not_priced",
                         "tokens": state.get("usage", {}),
+                        "tokenAccounting": "successful_response_only",
+                        "usageStatus": "reported"
+                        if all(
+                            key in state.get("usage", {})
+                            for key in ("input_tokens", "output_tokens")
+                        )
+                        else "partial"
+                        if state.get("usage")
+                        else "not_reported",
+                        "providerInfo": state.get("provider_info", {"provider": "unknown"}),
+                        "budgetEnforcement": "conservative_preflight_reservation",
+                        "outputLimitEnforcement": (
+                            state.get("provider_info", {}).get("capabilities") or {}
+                        ).get("output_limit", "fixture_only"),
+                        "budget": request.policy.execution_budget.model_dump(),
+                        "inputTokenUpperBound": state.get("input_token_bound", 0),
+                        "effectiveOutputLimit": state.get("output_token_limit", 0),
+                        "effectiveResponseByteLimit": state.get("response_byte_limit"),
                     },
                 }
             }

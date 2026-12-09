@@ -26,6 +26,8 @@ def pg_store():
     source = os.getenv("ARCHDECK_TEST_PG_DSN")
     if not source:
         pytest.skip("ARCHDECK_TEST_PG_DSN not configured (real PostgreSQL required)")
+    if not conninfo_to_dict(source).get("dbname", "").endswith("_verify"):
+        pytest.fail("PostgreSQL tests require a dedicated database ending in _verify")
     schema = "agent_test_" + uuid.uuid4().hex[:16]
     role = schema + "_worker"
     password = uuid.uuid4().hex
@@ -132,6 +134,16 @@ def test_real_processes_claim_one_owner(pg_store):
         assert process.exitcode == 0
     assert sorted(result[0] for result in results) == ["rejected", "won"]
     assert ("rejected", "execution_busy") in results
+
+
+def test_policy_can_reduce_shared_model_reservation_limit(pg_store):
+    dsn, _ = pg_store
+    registry = PostgresRegistry(dsn)
+    claim = registry.claim("budget-one-" + uuid.uuid4().hex, 1, "a" * 64)
+    registry.reserve_model(claim, max_attempts=1)
+    with pytest.raises(RegistryConflict, match="model_attempt_budget_exhausted"):
+        registry.reserve_model(claim, max_attempts=1)
+    assert registry.model_attempts(claim.run_id) == 1
 
 
 def test_actual_graph_new_fence_rejects_stale_completion_and_cancel(pg_store):

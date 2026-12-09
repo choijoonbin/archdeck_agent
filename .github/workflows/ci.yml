@@ -1,0 +1,51 @@
+name: Agent contracts and isolated PostgreSQL
+on:
+  push:
+    branches: [dev]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: archdeck_agent_verify
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d archdeck_agent_verify"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      ARCHDECK_AGENT_LIVE_ENABLED: "false"
+      LANGSMITH_TRACING: "false"
+      ARCHDECK_TEST_PG_DSN: postgresql://postgres@127.0.0.1:5432/archdeck_agent_verify
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.10"
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv lock --check
+      - run: uv sync --locked
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff format --check .
+      - name: Offline collector/model fixtures and real isolated PG contracts
+        run: uv run --frozen pytest -q --junitxml=artifacts/pytest.xml
+      - name: Require PostgreSQL coverage without skipped tests
+        run: >-
+          uv run --frozen python -c
+          "import xml.etree.ElementTree as E;
+          root=E.parse('artifacts/pytest.xml').getroot();
+          assert not root.findall('.//testcase/skipped'), 'Unexpected skipped tests in CI'"
+      - run: uv run --frozen archdeck-agent-eval fixtures/research-request.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-test-results
+          path: artifacts/pytest.xml

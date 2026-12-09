@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 import httpx
 
 from .contracts import KnowledgeDraft, TopicRevisionDraft
+from .provider_contract import ProviderCapabilities
 
 
 class ProviderError(RuntimeError):
@@ -123,12 +124,26 @@ def _validate_endpoint(provider: str, value: str) -> None:
 class ResponsesDraftProvider:
     """DWP-compatible bounded Azure v1 Responses adapter."""
 
+    capabilities = ProviderCapabilities(
+        transport="responses_http",
+        structured_output="native_schema",
+        output_limit="native_tokens",
+        usage_reporting="response_tokens",
+        cancellation="bounded_io",
+    )
+
     def __init__(
         self, configuration: ProviderConfiguration, transport: httpx.BaseTransport | None = None
     ):
         self.configuration = configuration
         self.transport = transport
         self.last_usage = {}
+
+    def constrain_output(self, max_output_tokens: int) -> None:
+        self.configuration = replace(
+            self.configuration,
+            max_output_tokens=min(self.configuration.max_output_tokens, max_output_tokens),
+        )
 
     def generate(self, source_context: str, run_id: str) -> KnowledgeDraft:
         config = self.configuration
@@ -215,6 +230,9 @@ class ResponsesDraftProvider:
                 for key in ("input_tokens", "output_tokens", "total_tokens")
                 if isinstance(usage.get(key), int)
             }
+            from .provider_registry import record_provider_success
+
+            record_provider_success(config)
             return draft
         except ProviderError:
             raise

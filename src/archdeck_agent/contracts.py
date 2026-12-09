@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .policy import canonicalize_url
 
 
 class Contract(BaseModel):
@@ -15,15 +19,76 @@ class SourceRule(Contract):
     feed_url: str | None = Field(default=None, max_length=2048)
     reuse_allowed: bool = False
 
+    @field_validator("host")
+    @classmethod
+    def public_hostname(cls, value: str) -> str:
+        import ipaddress
+        import re
+
+        try:
+            host = value.strip().encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            raise ValueError("invalid_source_host") from None
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("literal_ip_not_allowed")
+        if (
+            len(host) > 253
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host)
+            or "." not in host
+            or any(
+                not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+                for label in host.split(".")
+            )
+            or host.endswith((".localhost", ".local", ".internal"))
+        ):
+            raise ValueError("invalid_source_host")
+        return host
+
+    @field_validator("publisher_group")
+    @classmethod
+    def named_publisher(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("publisher_group_required")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def approved_feed(self) -> SourceRule:
+        if self.feed_url is not None:
+            canonicalize_url(self.feed_url, {self.host})
+        return self
+
+
+class ExecutionBudget(Contract):
+    """BE fixes the run budget; the worker may only reduce server-side limits."""
+
+    max_model_attempts: int = Field(default=2, ge=1, le=2, strict=True)
+    max_output_tokens: int = Field(default=4000, ge=128, le=16000, strict=True)
+    max_total_tokens: int = Field(default=200_000, ge=1024, le=1_000_000, strict=True)
+    require_hard_token_limit: bool = Field(default=False, strict=True)
+
 
 class ResearchPolicy(Contract):
     domain_id: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=80)
-    version: int = Field(ge=1)
-    lookback_days: int = Field(ge=1, le=365)
-    max_documents: int = Field(ge=1, le=50)
-    max_input_characters: int = Field(ge=100, le=100_000)
+    version: int = Field(ge=1, strict=True)
+    lookback_days: int = Field(ge=1, le=365, strict=True)
+    max_documents: int = Field(ge=1, le=50, strict=True)
+    max_input_characters: int = Field(ge=100, le=100_000, strict=True)
     sources: list[SourceRule] = Field(min_length=1, max_length=30)
     auto_publish: Literal[False] = False
+    execution_budget: ExecutionBudget = Field(default_factory=ExecutionBudget)
+    include_terms: list[str] = Field(default_factory=list, max_length=100)
+    exclude_terms: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator("include_terms", "exclude_terms")
+    @classmethod
+    def bounded_terms(cls, values):
+        if any(not item.strip() or len(item) > 500 for item in values):
+            raise ValueError("invalid_filter_term")
+        return values
 
     @model_validator(mode="after")
     def unique_hosts(self) -> ResearchPolicy:
@@ -96,6 +161,7 @@ class HarnessResult(Contract):
     published: Literal[False] = False
     external_calls: Literal[0] = 0
     validation_scope: Literal["evidence_linkage_only"] = "evidence_linkage_only"
+    quality: dict = Field(default_factory=dict)
 
 
 class TopicDiagramNode(Contract):
@@ -147,6 +213,38 @@ class TopicTradeOffs(Contract):
     cons: list[str]
 
 
+class PublicContentSource(Contract):
+    url: str = Field(min_length=1, max_length=2048)
+    title: str = Field(default="", max_length=255)
+    publisher: str = Field(default="", max_length=160)
+    applicableVersion: str | None = Field(default=None, max_length=500)
+
+    @field_validator("url")
+    @classmethod
+    def source_link(cls, value):
+        try:
+            parsed = urlsplit(value)
+            valid = (
+                parsed.scheme == "https"
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.password is None
+                and parsed.port in {None, 443}
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("public_source_https_required")
+        return value
+
+
+class PublicContentPublication(Contract):
+    status: Literal["active", "review_required", "withdrawn"]
+    reason: str = Field(max_length=4000)
+    replacementId: str | None = Field(default=None, max_length=80)
+    updatedAt: AwareDatetime | None = None
+
+
 class TopicSnapshot(Contract):
     """Canonical public content only. Personal notes/account fields are rejected."""
 
@@ -169,6 +267,13 @@ class TopicSnapshot(Contract):
     securityChecklistIds: list[str]
     relatedTermIds: list[str]
     relatedTopicIds: list[str]
+    sources: list[PublicContentSource] | None = Field(default=None, max_length=50)
+    applicableVersion: str | None = Field(default=None, max_length=500)
+    reviewedAt: date | None = None
+    reviewStatus: Literal["unreviewed", "reviewed", "needs_review"] | None = None
+    reviewNote: str | None = Field(default=None, max_length=10000)
+    applicability: str | None = Field(default=None, max_length=10000)
+    publication: PublicContentPublication | None = None
 
 
 class TopicRevisionContext(Contract):

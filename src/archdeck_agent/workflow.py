@@ -8,7 +8,15 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
 from .contracts import DiscardedDocument, HarnessRequest, HarnessResult
-from .policy import canonicalize_url, contains_instruction_marker, excerpt_digest, normalize_text
+from .policy import (
+    canonicalize_url,
+    contains_instruction_marker,
+    excerpt_digest,
+    excerpt_shingles,
+    near_duplicate_excerpt,
+    normalize_text,
+)
+from .quality import assess_quality
 
 
 class ResearchState(TypedDict):
@@ -18,6 +26,7 @@ class ResearchState(TypedDict):
     issues: list[str]
     stages: list[str]
     status: str
+    quality: dict
 
 
 def filter_documents(state: ResearchState) -> dict:
@@ -27,15 +36,18 @@ def filter_documents(state: ResearchState) -> dict:
     earliest = request.as_of - timedelta(days=policy.lookback_days)
     accepted, discarded = [], []
     seen_urls, seen_excerpts = set(), set()
+    seen_shingles = []
     input_size = 0
     for document in request.documents:
         reason = None
+        searchable = (document.title + " " + document.excerpt).casefold()
         try:
             canonical_url = canonicalize_url(document.url, hosts)
         except ValueError:
             canonical_url = ""
             reason = "unapproved_url"
         digest = excerpt_digest(document.excerpt)
+        shingles = excerpt_shingles(document.excerpt)
         if reason is None:
             if not document.reuse_allowed:
                 reason = "reuse_not_allowed"
@@ -47,8 +59,16 @@ def filter_documents(state: ResearchState) -> dict:
                 reason = "invalid_date_order"
             elif document.published_at < earliest:
                 reason = "outside_collection_window"
+            elif any(term.casefold() in searchable for term in policy.exclude_terms):
+                reason = "excluded_term"
+            elif policy.include_terms and not any(
+                term.casefold() in searchable for term in policy.include_terms
+            ):
+                reason = "included_term_not_found"
             elif canonical_url in seen_urls or digest in seen_excerpts:
                 reason = "duplicate"
+            elif any(near_duplicate_excerpt(shingles, previous) for previous in seen_shingles):
+                reason = "near_duplicate"
             elif contains_instruction_marker(document.excerpt):
                 reason = "instruction_marker_triage"
             elif len(accepted) >= policy.max_documents:
@@ -61,6 +81,7 @@ def filter_documents(state: ResearchState) -> dict:
             accepted.append(document.source_id)
             seen_urls.add(canonical_url)
             seen_excerpts.add(digest)
+            seen_shingles.append(shingles)
             input_size += len(document.excerpt)
     return {"accepted": accepted, "discarded": discarded, "stages": ["filter_documents"]}
 
@@ -94,7 +115,13 @@ def validate_evidence(state: ResearchState) -> dict:
             ):
                 issues.append("evidence_quote_not_found")
     issues.extend(request.draft.risk_flags)
-    return {"issues": sorted(set(issues)), "stages": [*state["stages"], "validate_evidence"]}
+    quality, quality_issues = assess_quality(request, state["accepted"])
+    issues.extend(quality_issues)
+    return {
+        "issues": sorted(set(issues)),
+        "quality": quality,
+        "stages": [*state["stages"], "validate_evidence"],
+    }
 
 
 def review_gate(state: ResearchState) -> dict:
@@ -128,6 +155,7 @@ def evaluate_fixture(request: HarnessRequest) -> HarnessResult:
                 "issues": [],
                 "stages": [],
                 "status": "held",
+                "quality": {},
             },
             config={"configurable": {"thread_id": request.run_id}},
         )
@@ -140,4 +168,5 @@ def evaluate_fixture(request: HarnessRequest) -> HarnessResult:
         status=state["status"],
         issues=state["issues"],
         stages=state["stages"],
+        quality=state["quality"],
     )

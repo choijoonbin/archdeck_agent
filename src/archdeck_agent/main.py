@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 from functools import lru_cache
 
 import psycopg
@@ -11,7 +12,9 @@ from fastapi.responses import JSONResponse
 from pydantic import Field
 
 from .contracts import Contract
-from .provider import ProviderConfiguration, ProviderError
+from .operations import diagnostic_report
+from .provider import ProviderError
+from .provider_registry import load_provider_configuration, provider_status
 from .registry import RegistryConflict
 from .runtime import ExecutionRequest, ResearchRuntime, RuntimeErrorCode
 
@@ -42,7 +45,17 @@ async def request_boundaries(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request, error):
-    return JSONResponse(status_code=422, content={"error": "invalid_request"})
+    fields = []
+    for issue in error.errors():
+        path = ".".join(
+            str(item)
+            if isinstance(item, int) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", str(item))
+            else "field"
+            for item in issue["loc"]
+            if item != "body"
+        )
+        fields.append({"field": path, "code": issue["type"]})
+    return JSONResponse(status_code=422, content={"error": "invalid_request", "fields": fields})
 
 
 @lru_cache
@@ -66,7 +79,7 @@ def health():
 @app.get("/readyz")
 def readiness():
     try:
-        config = ProviderConfiguration.from_environment()
+        config = load_provider_configuration()
         ready = (
             config.configured
             and config.live_enabled
@@ -89,7 +102,7 @@ def execute(run_id: str, body: ExecutionRequest):
     if run_id != body.runId:
         raise HTTPException(status_code=409, detail="run_identity_conflict")
     try:
-        config = ProviderConfiguration.from_environment()
+        config = load_provider_configuration()
         if not config.live_enabled or not config.configured:
             raise HTTPException(status_code=503, detail="provider_not_ready")
         return runtime().execute(body)
@@ -103,6 +116,19 @@ def execute(run_id: str, body: ExecutionRequest):
 
 class CancelRequest(Contract):
     leaseFence: int = Field(ge=1)
+
+
+@app.get("/internal/diagnostics", dependencies=[Depends(authorize)])
+def diagnostics():
+    try:
+        return diagnostic_report()
+    except ValueError:
+        raise HTTPException(status_code=503, detail="invalid_retention_configuration") from None
+
+
+@app.get("/internal/providers", dependencies=[Depends(authorize)])
+def providers():
+    return provider_status()
 
 
 @app.post("/internal/runs/{run_id}/cancel", dependencies=[Depends(authorize)])

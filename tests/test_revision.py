@@ -178,3 +178,37 @@ def test_new_diagram_fields_are_accepted_for_revision_snapshot():
         {**request_value().model_dump(), "targetTopic": value}
     )
     assert request.targetTopic.topic.diagramEdges[0].id == "loop"
+
+
+def test_public_provenance_and_publication_metadata_are_accepted_without_private_fields():
+    value = target()
+    value["topic"].update(
+        {
+            "sources": [
+                {
+                    "url": "https://example.org/spec",
+                    "title": "Public specification",
+                    "publisher": "Fixture",
+                }
+            ],
+            "applicableVersion": "Fixture v1",
+            "reviewedAt": "2026-11-27",
+            "reviewStatus": "reviewed",
+            "reviewNote": "Human review",
+            "applicability": "Example architecture only",
+            "publication": {
+                "status": "review_required",
+                "reason": "Upstream changed",
+                "replacementId": None,
+                "updatedAt": "2026-12-09T00:00:00Z",
+            },
+        }
+    )
+    request = ExecutionRequest.model_validate(
+        {**request_value().model_dump(), "targetTopic": value}
+    )
+    assert request.targetTopic.topic.sources[0].title == "Public specification"
+    assert request.targetTopic.topic.publication.status == "review_required"
+    value["topic"]["publication"]["privateMemo"] = "not a public field"
+    with pytest.raises(ValidationError):
+        ExecutionRequest.model_validate({**request_value().model_dump(), "targetTopic": value})
