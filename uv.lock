@@ -60,6 +60,7 @@ dependencies = [
     { name = "langsmith" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
+    { name = "truststore" },
     { name = "uvicorn" },
 ]
 
@@ -80,6 +81,7 @@ requires-dist = [
     { name = "langsmith", specifier = ">=0.16,<1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3,<4" },
     { name = "pydantic", specifier = ">=2.12,<3" },
+    { name = "truststore", specifier = ">=0.10.5,<0.11" },
     { name = "uvicorn", specifier = ">=0.52,<1" },
 ]
 

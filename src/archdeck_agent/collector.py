@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from urllib import robotparser
 from urllib.parse import urlsplit
 
+import truststore
 from defusedxml import ElementTree
 
 from .contracts import SourceDocument
@@ -51,7 +52,9 @@ def plain_text(value):
 
 class PinnedHTTPS(http.client.HTTPSConnection):
     def __init__(self, host, address, timeout):
-        super().__init__(host, timeout=timeout, context=ssl.create_default_context())
+        # Consult the OS trust store locally; never replace the process-wide SSL context.
+        context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        super().__init__(host, timeout=timeout, context=context)
         self.address = address
 
     def connect(self):

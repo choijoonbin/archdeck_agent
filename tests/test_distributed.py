@@ -223,13 +223,29 @@ def test_restart_reclaims_expiry_global_budget_and_identity(pg_store):
 
 
 def test_runtime_role_cannot_read_business_schema_or_create_objects(pg_store):
-    dsn, _ = pg_store
+    dsn, owner_dsn = pg_store
     PostgresRegistry(dsn).probe()
-    with psycopg.connect(dsn, autocommit=True) as db:
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            db.execute("CREATE TABLE forbidden_runtime_ddl(id integer)")
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            db.execute("SELECT * FROM archdeck.content_items LIMIT 0")
+    schema = "business_probe_" + uuid.uuid4().hex
+    table = sql.Identifier(schema, "content_items")
+    created = False
+    with psycopg.connect(owner_dsn, autocommit=True) as owner:
+        try:
+            owner.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            created = True
+            owner.execute(
+                sql.SQL("REVOKE ALL ON SCHEMA {} FROM PUBLIC").format(sql.Identifier(schema))
+            )
+            owner.execute(sql.SQL("CREATE TABLE {}(id integer)").format(table))
+            owner.execute(sql.SQL("INSERT INTO {} VALUES (42)").format(table))
+            assert owner.execute(sql.SQL("SELECT id FROM {}").format(table)).fetchone() == (42,)
+            with psycopg.connect(dsn, autocommit=True) as db:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    db.execute("CREATE TABLE forbidden_runtime_ddl(id integer)")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    db.execute(sql.SQL("SELECT id FROM {}").format(table))
+        finally:
+            if created:
+                owner.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
 def test_distributed_mode_requires_postgres(monkeypatch, tmp_path):

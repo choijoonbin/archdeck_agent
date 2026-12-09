@@ -18,6 +18,7 @@ dependencies = [
   "defusedxml>=0.7,<1",
   "langsmith>=0.16,<1",
   "pydantic>=2.12,<3",
+  "truststore>=0.10.5,<0.11",
   "uvicorn>=0.52,<1",
 ]
 
